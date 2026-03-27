@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { writeFile, unlink } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import type { NextAdapter } from "next";
 import type { ClaudeAdapterOptions, BuildCompleteContext } from "./types.ts";
@@ -57,25 +59,40 @@ async function writeBuildContext(ctx: BuildCompleteContext): Promise<string> {
     outputs: summarizeOutputs(ctx.outputs),
   };
 
-  await Bun.write(contextPath, JSON.stringify(context, null, 2));
+  await writeFile(contextPath, JSON.stringify(context, null, 2));
   return contextPath;
 }
 
-async function runClaude(prompt: string, cwd: string): Promise<void> {
-  const proc = Bun.spawn(["claude", "-p", "--verbose", prompt], {
-    cwd,
-    stdout: "inherit",
-    stderr: "inherit",
-    env: { ...process.env },
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function runClaude(prompt: string, cwd: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn("claude", ["-p", "--verbose", "--allowedTools", "Edit,Write,Bash", prompt], {
+      cwd,
+      stdio: "inherit",
+      env: { ...process.env },
+    });
+
+    proc.on("close", (code) => {
+      if (code !== 0) {
+        reject(
+          new Error(
+            `Claude Code exited with code ${code}. The AI could not figure out how to deploy your app.`
+          )
+        );
+      } else {
+        resolve();
+      }
+    });
+
+    proc.on("error", (err) => {
+      reject(
+        new Error(`Failed to spawn Claude Code: ${err.message}`)
+      );
+    });
   });
-
-  await proc.exited;
-
-  if (proc.exitCode !== 0) {
-    throw new Error(
-      `Claude Code exited with code ${proc.exitCode}. The AI could not figure out how to deploy your app.`
-    );
-  }
 }
 
 async function smokeTest(
@@ -85,37 +102,42 @@ async function smokeTest(
   const testPort = 10000 + Math.floor(Math.random() * 50000);
   const serverPath = path.join(outDir, "server.js");
 
-  const proc = Bun.spawn(["bun", serverPath], {
+  const stderrChunks: string[] = [];
+
+  const proc = spawn("node", [serverPath], {
     env: { ...process.env, PORT: String(testPort) },
-    stdout: "pipe",
-    stderr: "pipe",
+    stdio: ["ignore", "ignore", "pipe"],
   });
 
-  const stderrChunks: string[] = [];
-  const stderrReader = (async () => {
-    const reader = proc.stderr.getReader();
-    const decoder = new TextDecoder();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      stderrChunks.push(decoder.decode(value));
-    }
-  })();
+  proc.stderr.on("data", (chunk: Buffer) => {
+    stderrChunks.push(chunk.toString());
+  });
+
+  const exited = new Promise<number | null>((resolve) => {
+    proc.on("close", (code) => resolve(code));
+  });
 
   // Wait for the server to be ready (poll for up to 15 seconds)
   const startTime = Date.now();
   const timeout = 15_000;
-  let serverReady = false;
 
   while (Date.now() - startTime < timeout) {
+    // Check if process already exited (crashed)
+    if (proc.exitCode !== null) {
+      await exited;
+      return {
+        ok: false,
+        error: `Server crashed on startup. stderr:\n${stderrChunks.join("")}`,
+      };
+    }
+
     try {
       const res = await fetch(`http://localhost:${testPort}/`);
-      // Any response means the server is up
       const status = res.status;
       const body = await res.text().catch(() => "");
 
       proc.kill();
-      await proc.exited;
+      await exited;
 
       if (status >= 200 && status < 400) {
         return { ok: true };
@@ -126,22 +148,13 @@ async function smokeTest(
         error: `Server responded with status ${status}. Body: ${body.slice(0, 500)}`,
       };
     } catch {
-      // Server not ready yet — check if it crashed
-      if (proc.exitCode !== null) {
-        await stderrReader;
-        return {
-          ok: false,
-          error: `Server crashed on startup. stderr:\n${stderrChunks.join("")}`,
-        };
-      }
-      await Bun.sleep(500);
+      await sleep(500);
     }
   }
 
   // Timed out
   proc.kill();
-  await proc.exited;
-  await stderrReader;
+  await exited;
 
   return {
     ok: false,
@@ -205,7 +218,7 @@ export function createClaudeAdapter(
               `  \x1b[32m   Output in ${outDirRel}/\x1b[0m`
             );
             console.log(
-              `  \x1b[32m   Run with: bun ${outDirRel}/server.js\x1b[0m\n`
+              `  \x1b[32m   Run with: node ${outDirRel}/server.js\x1b[0m\n`
             );
             return;
           }
@@ -222,7 +235,6 @@ export function createClaudeAdapter(
       } finally {
         // Clean up the context file
         try {
-          const { unlink } = await import("node:fs/promises");
           await unlink(contextPath);
         } catch {}
       }

@@ -1,8 +1,12 @@
 {
   "name": "adapter-claude",
+  "main": "dist/index.js",
   "module": "index.ts",
   "type": "module",
   "private": true,
+  "scripts": {
+    "build": "bun build index.ts --outdir dist --target node"
+  },
   "devDependencies": {
     "@types/bun": "latest"
   },
